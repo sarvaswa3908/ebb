@@ -1,0 +1,226 @@
+DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ebb — Recovery & Band Sync</title>
+  <style>
+    :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2ea043; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:16px; max-width:900px; margin:auto; }
+    h1 { font-size:1.35rem; margin:0 0 12px; display:flex; align-items:center; justify-content:space-between; }
+    .badge { font-size:0.75rem; padding:4px 10px; border-radius:999px; background:#21262d; color:var(--muted); }
+    .badge.connected { background:rgba(46,160,67,0.2); color:#3fb950; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
+    button { background:var(--accent); color:#fff; border:none; padding:10px 16px; border-radius:8px; font-weight:600; cursor:pointer; font-size:0.9rem; }
+    button.sec { background:#21262d; border:1px solid var(--border); color:var(--text); }
+    button:disabled { opacity:0.5; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(145px, 1fr)); gap:12px; margin-bottom:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+    .label { font-size:0.75rem; color:var(--muted); text-transform:uppercase; }
+    .val { font-size:1.7rem; font-weight:700; margin-top:6px; }
+    .sub { font-size:0.75rem; color:var(--muted); margin-top:4px; }
+    details { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:14px; }
+    summary { font-weight:600; cursor:pointer; }
+    textarea { width:100%; height:190px; background:#010409; color:#7ee787; border:1px solid var(--border); border-radius:8px; padding:10px; font-family:monospace; font-size:0.78rem; margin-top:10px; }
+    input { background:#010409; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:9px 12px; font-size:0.85rem; flex:1; min-width:180px; }
+    table { width:100%; border-collapse:collapse; font-size:0.8rem; margin-top:10px; }
+    th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Ebb Recovery</span>
+    <span id="statusBadge" class="badge">Disconnected</span>
+  </h1>
+
+  <div class="row">
+    <button id="btnConnect" onclick="connectBand()">Connect Hammer Band</button>
+    <button id="btnDisconnect" class="sec" onclick="disconnectBand()" disabled>Disconnect</button>
+    <button class="sec" onclick="exportData('json')">Backup JSON</button>
+    <button class="sec" onclick="exportData('csv')">Backup CSV</button>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Heart Rate</div><div class="val" id="hrVal">--</div><div class="sub">BPM (Live)</div></div>
+    <div class="card"><div class="label">Battery</div><div class="val" id="batVal">--%</div><div class="sub">Band level</div></div>
+    <div class="card"><div class="label">Steps</div><div class="val" id="stepVal">--</div><div class="sub">Today</div></div>
+    <div class="card"><div class="label">SpO2 / Sleep</div><div class="val" id="spo2Val">--</div><div class="sub">From BLE / Log</div></div>
+  </div>
+
+  <details open>
+    <summary>Raw BLE Hex Log (For Protocol Discovery)</summary>
+    <div class="row" style="margin-top:10px;">
+      <input id="hexInput" placeholder="Send hex e.g. FE EA 10 05 01" />
+      <button class="sec" onclick="sendCustomHex()">Send Hex</button>
+      <button class="sec" onclick="copyLog()">Copy Log</button>
+      <button class="sec" onclick="document.getElementById('bleLog').value=''">Clear</button>
+    </div>
+    <textarea id="bleLog" readonly placeholder="Connect your band to see all GATT Services, UUIDs, and incoming hex packets..."></textarea>
+  </details>
+
+  <details>
+    <summary>Strava Workout Sync</summary>
+    <div class="row" style="margin-top:10px;">
+      <input id="stravaToken" placeholder="Paste Strava Access Token (activity:read)" />
+      <button class="sec" onclick="syncStrava()">Import Workouts</button>
+    </div>
+    <div id="stravaStatus" class="sub"></div>
+  </details>
+
+  <div class="card">
+    <div class="label">Saved History (Local IndexedDB)</div>
+    <table>
+      <thead><tr><th>Time</th><th>Type</th><th>Value</th></tr></thead>
+      <tbody id="historyBody"></tbody>
+    </table>
+  </div>
+
+<script>
+let bleDevice = null, writeChar = null, db = null;
+
+const req = indexedDB.open('EbbHealthDB', 1);
+req.onupgradeneeded = e => {
+  const d = e.target.result;
+  if (!d.objectStoreNames.contains('logs')) d.createObjectStore('logs', { keyPath: 'id', autoIncrement: true });
+};
+req.onsuccess = e => { db = e.target.result; renderHistory(); };
+
+function saveRecord(type, value, raw = '') {
+  if (!db) return;
+  const tx = db.transaction('logs', 'readwrite');
+  tx.objectStore('logs').add({ time: new Date().toLocaleString(), ts: Date.now(), type, value, raw });
+  tx.oncomplete = renderHistory;
+}
+
+function renderHistory() {
+  if (!db) return;
+  const tx = db.transaction('logs', 'readonly');
+  tx.objectStore('logs').getAll().onsuccess = e => {
+    const rows = e.target.result.slice(-15).reverse();
+    document.getElementById('historyBody').innerHTML = rows.map(r =>
+      `<tr><td>${r.time}</td><td>${r.type}</td><td>${r.value}</td></tr>`
+    ).join('');
+  };
+}
+
+function log(msg) {
+  const box = document.getElementById('bleLog');
+  box.value += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+  box.scrollTop = box.scrollHeight;
+}
+
+function toHex(buf) {
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join(' ');
+}
+
+async function connectBand() {
+  try {
+    log('Scanning for BLE devices...');
+    bleDevice = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [
+        '0000feea-0000-1000-8000-00805f9b34fb',
+        '0000fee9-0000-1000-8000-00805f9b34fb',
+        '0000fee7-0000-1000-8000-00805f9b34fb',
+        '0000fdda-0000-1000-8000-00805f9b34fb',
+        'battery_service',
+        'heart_rate'
+      ]
+    });
+
+    bleDevice.addEventListener('gattserverdisconnected', () => {
+      document.getElementById('statusBadge').textContent = 'Disconnected';
+      document.getElementById('statusBadge').className = 'badge';
+      document.getElementById('btnDisconnect').disabled = true;
+      log('Device disconnected.');
+    });
+
+    log(`Connecting to ${bleDevice.name || 'Unnamed Band'}...`);
+    const server = await bleDevice.gatt.connect();
+    document.getElementById('statusBadge').textContent = `Connected: ${bleDevice.name || 'Band'}`;
+    document.getElementById('statusBadge').className = 'badge connected';
+    document.getElementById('btnDisconnect').disabled = false;
+
+    const services = await server.getPrimaryServices();
+    for (const svc of services) {
+      log(`SERVICE: ${svc.uuid}`);
+      const chars = await svc.getCharacteristics();
+      for (const c of chars) {
+        const props = Object.keys(c.properties).filter(k => c.properties[k]).join(',');
+        log(`  CHAR: ${c.uuid} [${props}]`);
+
+        if (c.properties.write || c.properties.writeWithoutResponse) {
+          if (!writeChar || c.uuid.includes('fee2') || c.uuid.includes('fee1') || c.uuid.includes('fea1')) {
+            writeChar = c;
+          }
+        }
+
+        if (c.properties.read) {
+          try {
+            const val = await c.readValue();
+            log(`    READ (${c.uuid.slice(4,8)}): ${toHex(val.buffer)}`);
+            if (c.uuid.includes('2a19')) {
+              const bat = val.getUint8(0);
+              document.getElementById('batVal').textContent = bat + '%';
+              saveRecord('Battery', bat + '%');
+            }
+          } catch (e) {}
+        }
+
+        if (c.properties.notify || c.properties.indicate) {
+          try {
+            await c.startNotifications();
+            c.addEventListener('characteristicvaluechanged', ev => {
+              const dv = ev.target.value;
+              const hex = toHex(dv.buffer);
+              log(`NOTIFY [${c.uuid.slice(4,8)}]: ${hex}`);
+
+              if (c.uuid.includes('2a37')) {
+                const flags = dv.getUint8(0);
+                const hr = (flags & 1) ? dv.getUint16(1, true) : dv.getUint8(1);
+                document.getElementById('hrVal').textContent = hr;
+                saveRecord('Heart Rate', `${hr} BPM`, hex);
+              } else {
+                saveRecord(`BLE [${c.uuid.slice(4,8)}]`, hex, hex);
+              }
+            });
+            log(`    Subscribed to notifications`);
+          } catch (e) {
+            log(`    Notify failed: ${e.message}`);
+          }
+        }
+      }
+    }
+    log('Ready! Trigger Heart Rate or SpO2 on your band screen to capture live packets.');
+  } catch (err) {
+    log('ERROR: ' + err.message);
+  }
+}
+
+function disconnectBand() {
+  if (bleDevice && bleDevice.gatt.connected) bleDevice.gatt.disconnect();
+}
+
+async function sendCustomHex() {
+  if (!writeChar) return alert('No writable characteristic found yet.');
+  const clean = document.getElementById('hexInput').value.trim().split(/\s+/).map(h => parseInt(h, 16));
+  const bytes = new Uint8Array(clean);
+  await writeChar.writeValue(bytes);
+  log(`SENT [${writeChar.uuid.slice(4,8)}]: ${toHex(bytes.buffer)}`);
+}
+
+function copyLog() {
+  const box = document.getElementById('bleLog');
+  navigator.clipboard.writeText(box.value);
+  alert('BLE Log copied! Paste it in our chat to decode steps, SpO2, and sleep.');
+}
+
+async function syncStrava() {
+  const token = document.getElementById('stravaToken').value.trim();
+  if (!token) return alert('Paste your Strava Access Token first.');
+  const res = await fetch('https://strava.com', {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const data = await res.json();
