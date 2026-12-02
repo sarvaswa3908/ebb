@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ebb — Band Scanner</title>
+  <style>
+    body { margin:0; background:#0d1117; color:#e6edf3; font-family:system-ui,sans-serif; padding:16px; max-width:900px; margin:auto; }
+    h1 { font-size:1.3rem; display:flex; justify-content:space-between; align-items:center; }
+    .badge { font-size:0.75rem; padding:4px 10px; border-radius:999px; background:#21262d; color:#8b949e; }
+    .badge.ok { background:rgba(46,160,67,0.2); color:#3fb950; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; }
+    button { background:#2ea043; color:#fff; border:none; padding:12px 18px; border-radius:8px; font-weight:700; font-size:0.95rem; cursor:pointer; }
+    button.sec { background:#21262d; border:1px solid #30363d; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin-bottom:14px; }
+    .card { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:12px; }
+    .lbl { font-size:0.72rem; color:#8b949e; text-transform:uppercase; }
+    .val { font-size:1.6rem; font-weight:700; margin-top:4px; }
+    textarea { width:100%; height:220px; background:#010409; color:#7ee787; border:1px solid #30363d; border-radius:8px; padding:10px; font-family:monospace; font-size:0.8rem; }
+    input { background:#010409; color:#e6edf3; border:1px solid #30363d; border-radius:8px; padding:10px; flex:1; min-width:160px; }
+  </style>
+</head>
+<body>
+  <h1><span>Ebb Band Scanner</span><span id="st" class="badge">Ready</span></h1>
+
+  <div class="row">
+    <button id="btnConn">Connect Hammer Band</button>
+    <button id="btnCopy" class="sec">Copy Log</button>
+    <button id="btnExport" class="sec">Export JSON</button>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="lbl">Heart Rate</div><div class="val" id="hr">--</div></div>
+    <div class="card"><div class="lbl">Battery</div><div class="val" id="bat">--%</div></div>
+    <div class="card"><div class="lbl">Steps</div><div class="val" id="stp">--</div></div>
+    <div class="card"><div class="lbl">Packets Saved</div><div class="val" id="cnt">0</div></div>
+  </div>
+
+  <div class="row">
+    <input id="hexIn" placeholder="Hex cmd e.g. FE EA 10 05 01" />
+    <button id="btnSend" class="sec">Send Hex</button>
+  </div>
+
+  <textarea id="log" readonly></textarea>
+
+  <script>
+    const logEl = document.getElementById('log');
+    const saved = JSON.parse(localStorage.getItem('ebb_packets') || '[]');
+    document.getElementById('cnt').textContent = saved.length;
+
+    function addLog(msg) {
+      logEl.value += '[' + new Date().toLocaleTimeString() + '] ' + msg + '\n';
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    window.onerror = function(msg, url, line) {
+      addLog('JS ERROR (line ' + line + '): ' + msg);
+    };
+
+    addLog('Page loaded. Web Bluetooth supported: ' + Boolean(navigator.bluetooth));
+
+    let writeChar = null;
+
+    document.getElementById('btnConn').addEventListener('click', async function() {
+      addLog('Button tapped! Checking navigator.bluetooth...');
+      if (!navigator.bluetooth) {
+        addLog('ERROR: navigator.bluetooth is missing in this browser. Open in Chrome (not in-app browser) with Desktop Site OFF.');
+        return;
+      }
+      try {
+        addLog('Opening Bluetooth device picker...');
+        const device = await navigator.bluetooth.requestDevice({
+          acceptAllDevices: true,
+          optionalServices: [
+            '0000feea-0000-1000-8000-00805f9b34fb',
+            '0000fee9-0000-1000-8000-00805f9b34fb',
+            '0000fee7-0000-1000-8000-00805f9b34fb',
+            '0000fdda-0000-1000-8000-00805f9b34fb',
+            'battery_service',
+            'heart_rate'
+          ]
+        });
+        addLog('Selected: ' + (device.name || device.id));
+        const server = await device.gatt.connect();
+        document.getElementById('st').textContent = 'Connected';
+        document.getElementById('st').className = 'badge ok';
+
+        const services = await server.getPrimaryServices();
+        for (const svc of services) {
+          addLog('SERVICE: ' + svc.uuid);
+          const chars = await svc.getCharacteristics();
+          for (const c of chars) {
+            const p = Object.keys(c.properties).filter(k => c.properties[k]).join(',');
+            addLog('  CHAR: ' + c.uuid + ' [' + p + ']');
+            if (c.properties.write || c.properties.writeWithoutResponse) writeChar = c;
+            if (c.properties.read) {
+              try {
+                const v = await c.readValue();
+                const hex = [...new Uint8Array(v.buffer)].map(b => b.toString(16).padStart(2,'0')).join(' ');
+                addLog('    READ: ' + hex);
+                if (c.uuid.includes('2a19')) document.getElementById('bat').textContent = v.getUint8(0) + '%';
+              } catch (e) {}
+            }
+            if (c.properties.notify || c.properties.indicate) {
+              try {
+                await c.startNotifications();
+                c.addEventListener('characteristicvaluechanged', ev => {
+                  const dv = ev.target.value;
+                  const hex = [...new Uint8Array(dv.buffer)].map(b => b.toString(16).padStart(2,'0')).join(' ');
+                  addLog('NOTIFY [' + c.uuid.slice(4,8) + ']: ' + hex);
+                  saved.push({ t: new Date().toISOString(), uuid: c.uuid, hex });
+                  localStorage.setItem('ebb_packets', JSON.stringify(saved));
+                  document.getElementById('cnt').textContent = saved.length;
+                  if (c.uuid.includes('2a37')) {
+                    const hr = (dv.getUint8(0) & 1) ? dv.getUint16(1, true) : dv.getUint8(1);
+                    document.getElementById('hr').textContent = hr;
+                  }
+                });
+                addLog('    Subscribed to notifications');
+              } catch (e) {
+                addLog('    Notify error: ' + e.message);
+              }
+            }
+          }
+        }
+        addLog('Done! Trigger Heart Rate or SpO2 on your band now.');
+      } catch (err) {
+        addLog('BLE ERROR: ' + err.message);
+      }
+    });
+
+    document.getElementById('btnSend').addEventListener('click', async function() {
+      if (!writeChar) return addLog('No write characteristic yet.');
+      const bytes = new Uint8Array(document.getElementById('hexIn').value.trim().split(/\s+/).map(x => parseInt(x,16)));
+      await writeChar.writeValue(bytes);
+      addLog('SENT: ' + [...bytes].map(b => b.toString(16).padStart(2,'0')).join(' '));
+    });
+
+    document.getElementById('btnCopy').addEventListener('click', function() {
+      navigator.clipboard.writeText(logEl.value);
+      addLog('Log copied to clipboard!');
+    });
+
+    document.getElementById('btnExport').addEventListener('click', function() {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(saved, null, 2)], { type: 'application/json' }));
+      a.download = 'ebb-data.json';
+      a.click();
+    });
+  </script>
+</body>
+</html>
